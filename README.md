@@ -7,7 +7,7 @@ Everything runs 100% client-side in the browser—no backend, no tracking, and n
 ## Project Structure
 
 - [`index.html`](index.html) & [`redirect.js`](redirect.js) — **Receiver / Mobile Redirect Page**: reads `?link=...`, validates `upi://`, displays payee/mandate metadata & live `QRexpire` countdown, auto-launches the UPI app on load when valid, and provides fallback **Open UPI App** and **Copy UPI String** actions.
-- [`make.html`](make.html) & [`generator.js`](generator.js) — **QR Decoder & Link Generator Dashboard**: decodes UPI QR images locally using [`jsQR`](https://github.com/cozmo/jsQR) with multi-pass canvas preprocessing (quiet-zone padding, scaling, grayscale contrast enhancement, and Otsu binarization) or raw `upi://` text input, and generates shareable redirect URLs with a 5-item `localStorage` history.
+- [`make.html`](make.html) & [`generator.js`](generator.js) — **QR Decoder & Link Generator Dashboard**: decodes UPI QR images locally using native `BarcodeDetector` (primary), [`@zxing/browser`](https://github.com/zxing-js/browser) (fallback), and multi-pass [`jsQR`](https://github.com/cozmo/jsQR) with sliding-window region crops & interactive drag-to-crop recovery, or raw `upi://` text input, and generates shareable redirect URLs with a 5-item `localStorage` history.
 - [`upi-utils.js`](upi-utils.js) — Shared UPI URI parser, `QRexpire` timestamp parser, amount/countdown formatters, and clipboard/toast helpers.
 - [`styles.css`](styles.css) — Shared responsive dark-mode UI stylesheet.
 

@@ -1,5 +1,6 @@
 /**
  * QR Decoder & Redirect Link Generator Controller
+ * Engines: Native BarcodeDetector -> @zxing/browser -> Multi-pass jsQR + Sliding-Window Crops -> Interactive Cropper
  */
 (function () {
   'use strict';
@@ -25,6 +26,14 @@
     decodeError: document.getElementById('decode-error'),
     decodeErrorTitle: document.getElementById('decode-error-title'),
     decodeErrorDesc: document.getElementById('decode-error-desc'),
+
+    cropperPanel: document.getElementById('cropper-panel'),
+    cropperStage: document.getElementById('cropper-stage'),
+    cropperImg: document.getElementById('cropper-img'),
+    cropperBox: document.getElementById('cropper-box'),
+    cropperStatus: document.getElementById('cropper-status'),
+    cropperAutoZoomBtn: document.getElementById('cropper-auto-zoom-btn'),
+    cropperCloseBtn: document.getElementById('cropper-close-btn'),
 
     rawUpiForm: document.getElementById('raw-upi-form'),
     rawUpiInput: document.getElementById('raw-upi-input'),
@@ -64,9 +73,45 @@
   let activeCountdownTimer = null;
   let activePreviewObjectUrl = null;
   let currentShareUrl = '';
+  let zxingReaderInstance = null;
+
+  const cropperState = {
+    img: null,
+    objectUrl: null,
+    fileName: '',
+    dragging: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    rect: null,
+    autoZoomStep: 0,
+    decoding: false,
+  };
+
+  const SLIDING_REGIONS = [
+    { name: 'Center 60%', x: 0.2, y: 0.2, w: 0.6, h: 0.6 },
+    { name: 'Center 75%', x: 0.125, y: 0.125, w: 0.75, h: 0.75 },
+    { name: 'Top half', x: 0, y: 0, w: 1, h: 0.55 },
+    { name: 'Bottom half', x: 0, y: 0.45, w: 1, h: 0.55 },
+    { name: 'Top-Left quadrant', x: 0, y: 0, w: 0.55, h: 0.55 },
+    { name: 'Top-Right quadrant', x: 0.45, y: 0, w: 0.55, h: 0.55 },
+    { name: 'Bottom-Left quadrant', x: 0, y: 0.45, w: 0.55, h: 0.55 },
+    { name: 'Bottom-Right quadrant', x: 0.45, y: 0.45, w: 0.55, h: 0.55 },
+  ];
+
+  function isUpiText(text) {
+    return typeof text === 'string' && /^upi:\/\//i.test(text.trim());
+  }
+
+  function pickPreferredQrText(candidates) {
+    const valid = candidates.filter((v) => typeof v === 'string' && v.trim() !== '');
+    if (valid.length === 0) return null;
+    const upi = valid.find((v) => isUpiText(v));
+    return upi || valid[0];
+  }
 
   /* ========================================================================
-     Multi-Pass Canvas Preprocessing + jsQR Decoding
+     Canvas Rendering & Image Preprocessing Helpers
      ======================================================================== */
 
   function computeLuminanceStats(data, width, height, pad) {
@@ -181,21 +226,26 @@
     }
   }
 
-  function runDecodePass(img, options) {
-    const { targetMaxSide, smoothing, filter, label, bgColor } = options;
+  function renderCanvasRegion(img, options) {
     const natW = img.naturalWidth || img.width;
     const natH = img.naturalHeight || img.height;
-    const maxDim = Math.max(natW, natH);
+    const sx = Math.max(0, Math.round(options.sx ?? 0));
+    const sy = Math.max(0, Math.round(options.sy ?? 0));
+    const sw = Math.max(1, Math.min(natW - sx, Math.round(options.sw ?? natW)));
+    const sh = Math.max(1, Math.min(natH - sy, Math.round(options.sh ?? natH)));
 
-    let drawW = natW;
-    let drawH = natH;
-    if (targetMaxSide && maxDim > 0) {
-      const ratio = targetMaxSide / maxDim;
-      drawW = Math.max(1, Math.round(natW * ratio));
-      drawH = Math.max(1, Math.round(natH * ratio));
+    const maxDim = Math.max(sw, sh);
+    let drawW = sw;
+    let drawH = sh;
+    if (options.targetMaxSide && maxDim > 0) {
+      const ratio = options.targetMaxSide / maxDim;
+      drawW = Math.max(1, Math.round(sw * ratio));
+      drawH = Math.max(1, Math.round(sh * ratio));
     }
 
-    const pad = Math.max(36, Math.round(Math.max(drawW, drawH) * 0.08));
+    const pad = options.addQuietZone === false
+      ? 0
+      : Math.max(36, Math.round(Math.max(drawW, drawH) * 0.08));
     const cw = drawW + pad * 2;
     const ch = drawH + pad * 2;
 
@@ -204,75 +254,337 @@
     canvas.height = ch;
 
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.fillStyle = bgColor || '#ffffff';
+    ctx.fillStyle = options.bgColor || '#ffffff';
     ctx.fillRect(0, 0, cw, ch);
-    ctx.imageSmoothingEnabled = smoothing;
-    if (smoothing) {
+    ctx.imageSmoothingEnabled = options.smoothing !== false;
+    if (ctx.imageSmoothingEnabled) {
       ctx.imageSmoothingQuality = 'high';
     }
-    ctx.drawImage(img, pad, pad, drawW, drawH);
+    ctx.drawImage(img, sx, sy, sw, sh, pad, pad, drawW, drawH);
 
     const imageData = ctx.getImageData(0, 0, cw, ch);
-    if (filter) {
-      filter(imageData.data, cw, ch, pad);
+    if (options.filter) {
+      options.filter(imageData.data, cw, ch, pad);
+      ctx.putImageData(imageData, 0, 0);
     }
 
-    const result = window.jsQR(imageData.data, cw, ch, {
-      inversionAttempts: 'attemptBoth',
-    });
+    return { canvas, imageData, width: cw, height: ch, pad };
+  }
 
-    if (result && result.data) {
-      return { text: result.data, strategy: label };
+  /* ========================================================================
+     Engine 1: Native BarcodeDetector API
+     ======================================================================== */
+
+  async function tryBarcodeDetector(img, file, region) {
+    if (!('BarcodeDetector' in window)) return null;
+
+    try {
+      if (typeof window.BarcodeDetector.getSupportedFormats === 'function') {
+        const formats = await window.BarcodeDetector.getSupportedFormats();
+        if (Array.isArray(formats) && !formats.includes('qr_code')) {
+          return null;
+        }
+      }
+
+      const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+
+      // For cropped regions, detect directly on the cropped + padded canvas
+      if (region) {
+        const { canvas } = renderCanvasRegion(img, {
+          sx: region.sx,
+          sy: region.sy,
+          sw: region.sw,
+          sh: region.sh,
+          targetMaxSide: Math.max(region.sw, region.sh) < 600 ? 900 : null,
+          smoothing: true,
+          addQuietZone: true,
+        });
+        const results = await detector.detect(canvas);
+        const hit = pickPreferredQrText((results || []).map((r) => r && r.rawValue));
+        return hit ? { text: hit, strategy: 'Native BarcodeDetector (cropped)' } : null;
+      }
+
+      // Full-image detection: try ImageBitmap first (respects EXIF orientation), then img, then padded canvas
+      let bitmap = null;
+      if (typeof createImageBitmap === 'function') {
+        try {
+          bitmap = await createImageBitmap(file || img);
+        } catch (_err) {
+          bitmap = null;
+        }
+      }
+
+      try {
+        const candidates = [];
+        if (bitmap) candidates.push({ source: bitmap, label: 'Native BarcodeDetector' });
+        candidates.push({ source: img, label: 'Native BarcodeDetector' });
+
+        for (const candidate of candidates) {
+          try {
+            const results = await detector.detect(candidate.source);
+            const hit = pickPreferredQrText((results || []).map((r) => r && r.rawValue));
+            if (hit) return { text: hit, strategy: candidate.label };
+          } catch (_err) {
+            // Continue to next source
+          }
+        }
+
+        const { canvas: paddedCanvas } = renderCanvasRegion(img, {
+          targetMaxSide: null,
+          smoothing: true,
+          addQuietZone: true,
+        });
+        const paddedResults = await detector.detect(paddedCanvas);
+        const paddedHit = pickPreferredQrText((paddedResults || []).map((r) => r && r.rawValue));
+        if (paddedHit) {
+          return { text: paddedHit, strategy: 'Native BarcodeDetector (quiet-zone padded)' };
+        }
+      } finally {
+        if (bitmap && typeof bitmap.close === 'function') {
+          bitmap.close();
+        }
+      }
+    } catch (_err) {
+      return null;
+    }
+
+    return null;
+  }
+
+  /* ========================================================================
+     Engine 2: @zxing/browser (BrowserQRCodeReader)
+     ======================================================================== */
+
+  function getZxingReader() {
+    if (zxingReaderInstance) return zxingReaderInstance;
+    if (window.ZXingBrowser && typeof window.ZXingBrowser.BrowserQRCodeReader === 'function') {
+      zxingReaderInstance = new window.ZXingBrowser.BrowserQRCodeReader();
+      return zxingReaderInstance;
     }
     return null;
   }
 
-  function decodeQrFromImage(img) {
-    if (typeof window.jsQR !== 'function') {
-      throw new Error('QR decoder library (jsQR) failed to load. Check your network connection or reload the page.');
+  function extractZxingText(result) {
+    if (!result) return null;
+    if (typeof result.getText === 'function') return result.getText();
+    if (typeof result.text === 'string') return result.text;
+    return null;
+  }
+
+  async function tryZxingDecode(img, region) {
+    const reader = getZxingReader();
+    if (!reader) return null;
+
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    let firstNonUpi = null;
+
+    const tryCanvas = async (canvas, strategy) => {
+      try {
+        const res = await reader.decodeFromCanvas(canvas);
+        const text = extractZxingText(res);
+        if (!text) return null;
+        if (isUpiText(text)) return { text, strategy };
+        if (!firstNonUpi) firstNonUpi = { text, strategy };
+      } catch (_err) {
+        // NotFoundException expected when no QR is detected in this pass
+      }
+      return null;
+    };
+
+    if (region) {
+      const cropNormal = renderCanvasRegion(img, {
+        sx: region.sx,
+        sy: region.sy,
+        sw: region.sw,
+        sh: region.sh,
+        targetMaxSide: 1000,
+        smoothing: true,
+      }).canvas;
+      const hit1 = await tryCanvas(cropNormal, 'ZXing-js (cropped)');
+      if (hit1) return hit1;
+
+      const cropContrast = renderCanvasRegion(img, {
+        sx: region.sx,
+        sy: region.sy,
+        sw: region.sw,
+        sh: region.sh,
+        targetMaxSide: 1100,
+        smoothing: true,
+        filter: applyContrastGrayscale,
+      }).canvas;
+      const hit2 = await tryCanvas(cropContrast, 'ZXing-js (cropped + contrast)');
+      return hit2 || firstNonUpi;
     }
 
-    const maxDim = Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height);
+    // Full-image ZXing attempts: padded canvas -> raw img -> contrast canvas -> center/halves
+    const maxDim = Math.max(natW, natH);
+    const paddedCanvas = renderCanvasRegion(img, {
+      targetMaxSide: maxDim > 1800 ? 1500 : null,
+      smoothing: true,
+    }).canvas;
+    const paddedHit = await tryCanvas(paddedCanvas, 'ZXing-js');
+    if (paddedHit) return paddedHit;
 
-    const passes = [
+    try {
+      const imgRes = await reader.decodeFromImageElement(img);
+      const text = extractZxingText(imgRes);
+      if (text) {
+        if (isUpiText(text)) return { text, strategy: 'ZXing-js (native image)' };
+        if (!firstNonUpi) firstNonUpi = { text, strategy: 'ZXing-js (native image)' };
+      }
+    } catch (_err) {
+      // Ignore
+    }
+
+    const contrastCanvas = renderCanvasRegion(img, {
+      targetMaxSide: 1200,
+      smoothing: true,
+      filter: applyContrastGrayscale,
+    }).canvas;
+    const contrastHit = await tryCanvas(contrastCanvas, 'ZXing-js (contrast enhanced)');
+    if (contrastHit) return contrastHit;
+
+    // Sliding-window regions for ZXing on uncropped phone screenshots
+    for (const win of SLIDING_REGIONS.slice(0, 4)) {
+      const regionCanvas = renderCanvasRegion(img, {
+        sx: win.x * natW,
+        sy: win.y * natH,
+        sw: win.w * natW,
+        sh: win.h * natH,
+        targetMaxSide: 1000,
+        smoothing: true,
+      }).canvas;
+      const winHit = await tryCanvas(regionCanvas, `ZXing-js (${win.name})`);
+      if (winHit) return winHit;
+    }
+
+    return firstNonUpi;
+  }
+
+  /* ========================================================================
+     Engine 3: Multi-Pass jsQR + Sliding-Window Region Crops
+     ======================================================================== */
+
+  function runJsQrOnRegion(img, options) {
+    const rendered = renderCanvasRegion(img, options);
+    const result = window.jsQR(rendered.imageData.data, rendered.width, rendered.height, {
+      inversionAttempts: 'attemptBoth',
+    });
+
+    if (result && result.data) {
+      return { text: result.data, strategy: options.label };
+    }
+    return null;
+  }
+
+  function tryJsQr(img, region) {
+    if (typeof window.jsQR !== 'function') {
+      return null;
+    }
+
+    const natW = img.naturalWidth || img.width;
+    const natH = img.naturalHeight || img.height;
+    let firstNonUpi = null;
+
+    const recordOrReturn = (hit) => {
+      if (!hit) return null;
+      if (isUpiText(hit.text)) return hit;
+      if (!firstNonUpi) firstNonUpi = hit;
+      return null;
+    };
+
+    if (region) {
+      const cropPasses = [
+        {
+          label: 'jsQR (cropped)',
+          sx: region.sx,
+          sy: region.sy,
+          sw: region.sw,
+          sh: region.sh,
+          targetMaxSide: 900,
+          smoothing: true,
+          filter: null,
+        },
+        {
+          label: 'jsQR (cropped crisp)',
+          sx: region.sx,
+          sy: region.sy,
+          sw: region.sw,
+          sh: region.sh,
+          targetMaxSide: 1000,
+          smoothing: false,
+          filter: null,
+        },
+        {
+          label: 'jsQR (cropped + contrast)',
+          sx: region.sx,
+          sy: region.sy,
+          sw: region.sw,
+          sh: region.sh,
+          targetMaxSide: 1100,
+          smoothing: true,
+          filter: applyContrastGrayscale,
+        },
+        {
+          label: 'jsQR (cropped + Otsu)',
+          sx: region.sx,
+          sy: region.sy,
+          sw: region.sw,
+          sh: region.sh,
+          targetMaxSide: 1200,
+          smoothing: true,
+          filter: (d, w, h, p) => applyOtsuBinarization(d, w, h, p),
+        },
+      ];
+
+      for (const pass of cropPasses) {
+        const upiHit = recordOrReturn(runJsQrOnRegion(img, pass));
+        if (upiHit) return upiHit;
+      }
+      return firstNonUpi;
+    }
+
+    const maxDim = Math.max(natW, natH);
+    const fullPasses = [
       {
-        label: 'Original + quiet-zone padding',
+        label: 'jsQR (quiet-zone padded)',
         targetMaxSide: maxDim > 1800 ? 1400 : null,
         smoothing: true,
         filter: null,
       },
       {
-        label: 'Scaled (1000px) crisp + quiet zone',
+        label: 'jsQR (scaled 1000px crisp)',
         targetMaxSide: 1000,
         smoothing: false,
         filter: null,
       },
       {
-        label: 'Grayscale contrast enhancement',
+        label: 'jsQR (grayscale contrast)',
         targetMaxSide: maxDim < 900 ? 1100 : 1200,
         smoothing: true,
         filter: applyContrastGrayscale,
       },
       {
-        label: 'Otsu adaptive binarization',
+        label: 'jsQR (Otsu binarization)',
         targetMaxSide: 1200,
         smoothing: true,
         filter: (d, w, h, p) => applyOtsuBinarization(d, w, h, p),
       },
       {
-        label: 'High-res upscale (1600px) + Otsu binarization',
+        label: 'jsQR (1600px + Otsu)',
         targetMaxSide: 1600,
         smoothing: true,
         filter: (d, w, h, p) => applyOtsuBinarization(d, w, h, p),
       },
       {
-        label: 'Thresholded monochrome pass',
+        label: 'jsQR (monochrome threshold)',
         targetMaxSide: 1100,
         smoothing: false,
         filter: (d, w, h, p) => applyOtsuBinarization(d, w, h, p, 145),
       },
       {
-        label: 'Inverted dark canvas pass (transparent light QR)',
+        label: 'jsQR (dark canvas transparent)',
         targetMaxSide: 1100,
         smoothing: false,
         bgColor: '#000000',
@@ -280,16 +592,83 @@
       },
     ];
 
-    for (const pass of passes) {
-      const hit = runDecodePass(img, pass);
-      if (hit) return hit;
+    for (const pass of fullPasses) {
+      const upiHit = recordOrReturn(runJsQrOnRegion(img, pass));
+      if (upiHit) return upiHit;
     }
 
-    return null;
+    // Sliding-window region crops at full source resolution for uncropped screenshots & Telegram photos
+    for (const win of SLIDING_REGIONS) {
+      const sx = win.x * natW;
+      const sy = win.y * natH;
+      const sw = win.w * natW;
+      const sh = win.h * natH;
+
+      const cleanHit = recordOrReturn(runJsQrOnRegion(img, {
+        label: `jsQR (${win.name} crop)`,
+        sx,
+        sy,
+        sw,
+        sh,
+        targetMaxSide: 1000,
+        smoothing: true,
+        filter: null,
+      }));
+      if (cleanHit) return cleanHit;
+
+      const otsuHit = recordOrReturn(runJsQrOnRegion(img, {
+        label: `jsQR (${win.name} + Otsu)`,
+        sx,
+        sy,
+        sw,
+        sh,
+        targetMaxSide: 1100,
+        smoothing: true,
+        filter: (d, w, h, p) => applyOtsuBinarization(d, w, h, p),
+      }));
+      if (otsuHit) return otsuHit;
+    }
+
+    return firstNonUpi;
   }
 
   /* ========================================================================
-     Error & Preview Helpers
+     Unified Multi-Engine Decode Pipeline
+     ======================================================================== */
+
+  async function decodeWithAllEngines(img, file, region) {
+    let firstNonUpi = null;
+
+    // 1. Native BarcodeDetector API
+    const nativeHit = await tryBarcodeDetector(img, file, region);
+    if (nativeHit) {
+      if (isUpiText(nativeHit.text)) return nativeHit;
+      firstNonUpi = nativeHit;
+    }
+
+    // 2. @zxing/browser fallback
+    const zxingHit = await tryZxingDecode(img, region);
+    if (zxingHit) {
+      if (isUpiText(zxingHit.text)) return zxingHit;
+      if (!firstNonUpi) firstNonUpi = zxingHit;
+    }
+
+    // 3. Multi-pass jsQR + sliding-window crops fallback
+    const jsQrHit = tryJsQr(img, region);
+    if (jsQrHit) {
+      if (isUpiText(jsQrHit.text)) return jsQrHit;
+      if (!firstNonUpi) firstNonUpi = jsQrHit;
+    }
+
+    if (!nativeHit && !zxingHit && typeof window.jsQR !== 'function' && !getZxingReader()) {
+      throw new Error('QR decoder libraries failed to load and BarcodeDetector is unavailable in this browser.');
+    }
+
+    return firstNonUpi;
+  }
+
+  /* ========================================================================
+     Error, Preview & Interactive Cropper Helpers
      ======================================================================== */
 
   function showDecodeError(title, desc) {
@@ -300,6 +679,124 @@
 
   function clearDecodeError() {
     els.decodeError.classList.add('hidden');
+  }
+
+  function setCropperStatus(text) {
+    if (!text) {
+      els.cropperStatus.classList.add('hidden');
+      els.cropperStatus.textContent = '';
+      return;
+    }
+    els.cropperStatus.textContent = text;
+    els.cropperStatus.classList.remove('hidden');
+  }
+
+  function closeCropper(revokeObjectUrl) {
+    if (revokeObjectUrl && cropperState.objectUrl && cropperState.objectUrl !== activePreviewObjectUrl) {
+      URL.revokeObjectURL(cropperState.objectUrl);
+    }
+    cropperState.img = null;
+    cropperState.objectUrl = null;
+    cropperState.fileName = '';
+    cropperState.dragging = false;
+    cropperState.pointerId = null;
+    cropperState.rect = null;
+    cropperState.autoZoomStep = 0;
+    cropperState.decoding = false;
+
+    els.cropperBox.classList.add('hidden');
+    els.cropperImg.removeAttribute('src');
+    els.cropperPanel.classList.add('hidden');
+    setCropperStatus('');
+  }
+
+  function openCropper(img, objectUrl, fileName) {
+    closeCropper(true);
+    cropperState.img = img;
+    cropperState.objectUrl = objectUrl;
+    cropperState.fileName = fileName || 'Uploaded QR';
+    cropperState.autoZoomStep = 0;
+
+    els.cropperImg.src = objectUrl;
+    els.cropperBox.classList.add('hidden');
+    els.cropperPanel.classList.remove('hidden');
+    setCropperStatus('Drag across the QR code or click Auto-Center Zoom.');
+  }
+
+  function renderSelectionBox(x, y, w, h) {
+    els.cropperBox.style.left = `${x}px`;
+    els.cropperBox.style.top = `${y}px`;
+    els.cropperBox.style.width = `${w}px`;
+    els.cropperBox.style.height = `${h}px`;
+    els.cropperBox.classList.remove('hidden');
+  }
+
+  async function decodeFromCropBox(displayRect, label) {
+    if (!cropperState.img || cropperState.decoding) return;
+    const imgRect = els.cropperImg.getBoundingClientRect();
+    if (!imgRect.width || !imgRect.height) return;
+
+    const natW = cropperState.img.naturalWidth || cropperState.img.width;
+    const natH = cropperState.img.naturalHeight || cropperState.img.height;
+    const scaleX = natW / imgRect.width;
+    const scaleY = natH / imgRect.height;
+
+    const region = {
+      sx: Math.max(0, Math.round(displayRect.x * scaleX)),
+      sy: Math.max(0, Math.round(displayRect.y * scaleY)),
+      sw: Math.max(10, Math.round(displayRect.w * scaleX)),
+      sh: Math.max(10, Math.round(displayRect.h * scaleY)),
+    };
+
+    cropperState.decoding = true;
+    setCropperStatus(`Scanning cropped area (${region.sw} × ${region.sh} px)…`);
+
+    try {
+      const decoded = await decodeWithAllEngines(cropperState.img, null, region);
+      if (!decoded) {
+        setCropperStatus('No QR found in this selection. Drag a slightly wider box (include the white border around the QR).');
+        return;
+      }
+
+      const parsed = parseUpiLink(decoded.text);
+      if (!parsed.valid) {
+        const snippet = decoded.text.length > 90 ? `${decoded.text.slice(0, 90)}…` : decoded.text;
+        showDecodeError(
+          'QR Code Is Not a UPI Link',
+          `Decoded payload "${snippet}" does not start with upi://pay or upi://mandate.`
+        );
+        setCropperStatus('Decoded QR in selection, but it is not a UPI link.');
+        return;
+      }
+
+      const croppedCanvas = renderCanvasRegion(cropperState.img, {
+        sx: region.sx,
+        sy: region.sy,
+        sw: region.sw,
+        sh: region.sh,
+        targetMaxSide: 600,
+        smoothing: true,
+        addQuietZone: true,
+      }).canvas;
+      const previewSrc = croppedCanvas.toDataURL('image/png');
+      const fileName = cropperState.fileName;
+
+      closeCropper(true);
+      renderGeneratedResult(parsed, {
+        strategyLabel: `Decoded via ${decoded.strategy} (${label})`,
+        imageInfo: {
+          src: previewSrc,
+          objectUrl: null,
+          name: `${fileName} (cropped)`,
+          dims: `${region.sw} × ${region.sh} px`,
+        },
+      });
+      showToast('QR decoded from cropped area', 'success');
+    } catch (err) {
+      setCropperStatus(err && err.message ? err.message : 'Failed to scan cropped region.');
+    } finally {
+      cropperState.decoding = false;
+    }
   }
 
   function updateQrPreview(imageInfo) {
@@ -481,6 +978,7 @@
       info.addEventListener('click', () => {
         const parsed = parseUpiLink(item.upiLink);
         if (parsed.valid) {
+          closeCropper(true);
           renderGeneratedResult(parsed, {
             strategyLabel: 'Loaded from session history',
             imageInfo: null,
@@ -554,6 +1052,7 @@
      ======================================================================== */
 
   function processRawUpiText(rawText, strategyLabel) {
+    closeCropper(true);
     const parsed = parseUpiLink(rawText);
     if (!parsed.valid) {
       showDecodeError('Invalid UPI Link', parsed.error);
@@ -575,29 +1074,31 @@
     }
 
     clearDecodeError();
+    closeCropper(true);
+
     const objectUrl = URL.createObjectURL(file);
     const img = new Image();
 
-    img.onload = () => {
+    img.onload = async () => {
       try {
-        const decoded = decodeQrFromImage(img);
+        const decoded = await decodeWithAllEngines(img, file, null);
         if (!decoded) {
-          URL.revokeObjectURL(objectUrl);
           showDecodeError(
-            'No QR Code Detected',
-            'Multi-pass jsQR could not locate a readable QR code. Try cropping closer to the QR square or pasting a sharper screenshot.'
+            'Automatic Detection Failed',
+            'Could not isolate a QR code automatically. Drag a selection box around the QR code below or tap Auto-Center Zoom.'
           );
+          openCropper(img, objectUrl, file.name || sourceLabel || 'QR Image');
           return;
         }
 
         const parsed = parseUpiLink(decoded.text);
         if (!parsed.valid) {
-          URL.revokeObjectURL(objectUrl);
           const previewSnippet = decoded.text.length > 90 ? `${decoded.text.slice(0, 90)}…` : decoded.text;
           showDecodeError(
             'QR Code Is Not a UPI Link',
-            `Decoded payload "${previewSnippet}" does not start with upi://pay or upi://mandate.`
+            `Decoded payload "${previewSnippet}" does not start with upi://pay or upi://mandate. If another QR is in this photo, crop around it below.`
           );
+          openCropper(img, objectUrl, file.name || sourceLabel || 'QR Image');
           return;
         }
 
@@ -623,6 +1124,82 @@
     };
 
     img.src = objectUrl;
+  }
+
+  function bindCropperEvents() {
+    const getLocalPoint = (e) => {
+      const rect = els.cropperStage.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.min(rect.width, e.clientX - rect.left)),
+        y: Math.max(0, Math.min(rect.height, e.clientY - rect.top)),
+      };
+    };
+
+    els.cropperStage.addEventListener('pointerdown', (e) => {
+      if (!cropperState.img || cropperState.decoding) return;
+      e.preventDefault();
+      const pt = getLocalPoint(e);
+      cropperState.dragging = true;
+      cropperState.pointerId = e.pointerId;
+      cropperState.startX = pt.x;
+      cropperState.startY = pt.y;
+      cropperState.rect = { x: pt.x, y: pt.y, w: 0, h: 0 };
+      els.cropperStage.setPointerCapture(e.pointerId);
+      renderSelectionBox(pt.x, pt.y, 0, 0);
+    });
+
+    els.cropperStage.addEventListener('pointermove', (e) => {
+      if (!cropperState.dragging || e.pointerId !== cropperState.pointerId) return;
+      const pt = getLocalPoint(e);
+      const x = Math.min(cropperState.startX, pt.x);
+      const y = Math.min(cropperState.startY, pt.y);
+      const w = Math.abs(pt.x - cropperState.startX);
+      const h = Math.abs(pt.y - cropperState.startY);
+      cropperState.rect = { x, y, w, h };
+      renderSelectionBox(x, y, w, h);
+    });
+
+    const finishDrag = (e) => {
+      if (!cropperState.dragging || e.pointerId !== cropperState.pointerId) return;
+      cropperState.dragging = false;
+      if (els.cropperStage.hasPointerCapture(e.pointerId)) {
+        els.cropperStage.releasePointerCapture(e.pointerId);
+      }
+
+      const rect = cropperState.rect;
+      if (!rect || rect.w < 16 || rect.h < 16) {
+        els.cropperBox.classList.add('hidden');
+        setCropperStatus('Selection too small — drag a wider box around the QR code.');
+        return;
+      }
+
+      decodeFromCropBox(rect, 'Manual crop');
+    };
+
+    els.cropperStage.addEventListener('pointerup', finishDrag);
+    els.cropperStage.addEventListener('pointercancel', finishDrag);
+
+    els.cropperAutoZoomBtn.addEventListener('click', () => {
+      if (!cropperState.img || cropperState.decoding) return;
+      const imgRect = els.cropperImg.getBoundingClientRect();
+      if (!imgRect.width || !imgRect.height) return;
+
+      const ratios = [0.55, 0.4, 0.28];
+      const ratio = ratios[cropperState.autoZoomStep % ratios.length];
+      cropperState.autoZoomStep++;
+
+      const w = Math.round(imgRect.width * ratio);
+      const h = Math.round(imgRect.height * ratio);
+      const x = Math.round((imgRect.width - w) / 2);
+      const y = Math.round((imgRect.height - h) / 2);
+
+      renderSelectionBox(x, y, w, h);
+      decodeFromCropBox({ x, y, w, h }, `Auto-Center ${Math.round(ratio * 100)}%`);
+    });
+
+    els.cropperCloseBtn.addEventListener('click', () => {
+      closeCropper(true);
+    });
   }
 
   function bindEvents() {
@@ -712,7 +1289,6 @@
     });
 
     els.rawUpiInput.addEventListener('paste', () => {
-      // Wait for pasted text to populate the textarea, then auto-generate if valid upi://
       setTimeout(() => {
         const val = els.rawUpiInput.value.trim();
         if (/^upi:\/\//i.test(val)) {
@@ -724,6 +1300,7 @@
     els.clearInputBtn.addEventListener('click', () => {
       els.rawUpiInput.value = '';
       clearDecodeError();
+      closeCropper(true);
       els.rawUpiInput.focus();
     });
 
@@ -749,6 +1326,8 @@
       renderHistory();
       showToast('Session history cleared', 'success');
     });
+
+    bindCropperEvents();
   }
 
   function init() {

@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#0b0f17">
   <title>UPI QR Decoder &amp; Redirect Link Generator</title>
   <link rel="stylesheet" href="styles.css">
+  <script defer src="https://unpkg.com/@zxing/browser@0.1.5/umd/zxing-browser.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
   <script defer src="upi-utils.js"></script>
   <script defer src="generator.js"></script>
@@ -42,7 +43,7 @@
               <h1 class="card__title">Decode QR or UPI String</h1>
               <p class="card__subtitle">100% browser-based — QR images never leave your device.</p>
             </div>
-            <span class="badge badge--neutral">Multi-pass jsQR</span>
+            <span class="badge badge--neutral">BarcodeDetector · ZXing · jsQR</span>
           </div>
 
           <!-- Dropzone + File Picker + Paste Hint -->
@@ -84,6 +85,25 @@
               <p id="decode-error-title" class="status-banner__title">Could not decode QR</p>
               <p id="decode-error-desc" class="status-banner__desc"></p>
             </div>
+          </div>
+
+          <!-- Interactive Fallback Cropper -->
+          <div id="cropper-panel" class="cropper-panel hidden">
+            <div class="cropper-panel__head">
+              <h2 class="cropper-panel__title">Manual QR Cropper</h2>
+              <div class="cropper-panel__actions">
+                <button id="cropper-auto-zoom-btn" type="button" class="btn btn--secondary btn--icon">Auto-Center Zoom</button>
+                <button id="cropper-close-btn" type="button" class="btn btn--danger-ghost">Close</button>
+              </div>
+            </div>
+            <p class="cropper-panel__hint">
+              Drag a box around the QR code on the image below to crop and re-run detection immediately.
+            </p>
+            <div id="cropper-stage" class="cropper-stage">
+              <img id="cropper-img" class="cropper-img" alt="Uploaded image for manual QR cropping">
+              <div id="cropper-box" class="cropper-box hidden"></div>
+            </div>
+            <p id="cropper-status" class="cropper-status hidden"></p>
           </div>
 
           <div class="divider-label">or paste raw UPI string</div>
