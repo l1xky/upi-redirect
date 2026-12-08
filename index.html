@@ -1,23 +1,157 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Opening UPI...</title>
+  <meta name="theme-color" content="#0b0f17">
+  <title>UPI Redirect — Open Payment or AutoPay Mandate</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="upi-utils.js"></script>
+  <script defer src="redirect.js"></script>
 </head>
 <body>
-  <p id="msg">Redirecting to UPI app...</p>
-  <a id="btn" style="display:none; padding:12px 20px; background:#000; color:#fff; text-decoration:none; border-radius:6px;">Open UPI App</a>
-  <script>
-    const upi = new URLSearchParams(window.location.search).get("link");
-    if (upi && upi.startsWith("upi://")) {
-      const btn = document.getElementById("btn");
-      btn.href = upi;
-      btn.style.display = "inline-block";
-      window.location.href = upi;
-    } else {
-      document.getElementById("msg").innerText = "Invalid UPI link.";
-    }
-  </script>
+  <div class="page-shell page-shell--narrow">
+    <header class="topbar">
+      <a href="index.html" class="brand">
+        <span class="brand__icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 17L17 7"></path>
+            <path d="M7 7h10v10"></path>
+          </svg>
+        </span>
+        <span>
+          UPI Redirect
+          <span class="brand__sub">Instant Mobile App Handoff</span>
+        </span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="make.html" class="nav-pill">Create Link</a>
+      </nav>
+    </header>
+
+    <main>
+      <!-- Invalid / Missing Link Error Card -->
+      <section id="error-card" class="card hidden" aria-live="polite">
+        <div class="status-banner status-banner--error">
+          <div class="status-banner__icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fb7185" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="12" y1="8" x2="12" y2="12"></line>
+              <line x1="12" y1="16" x2="12.01" y2="16"></line>
+            </svg>
+          </div>
+          <div>
+            <h1 id="error-title" class="status-banner__title">Invalid UPI Link</h1>
+            <p id="error-message" class="status-banner__desc">No valid UPI payload was found in the URL.</p>
+          </div>
+        </div>
+
+        <p class="card__subtitle">
+          Shareable links must include a <code class="mono">?link=upi%3A%2F%2F...</code> query parameter starting with
+          <code class="mono">upi://pay</code> or <code class="mono">upi://mandate</code>.
+        </p>
+
+        <div class="actions-stack">
+          <a href="make.html" class="btn btn--primary btn--lg btn--full">Open QR Decoder &amp; Link Generator</a>
+        </div>
+      </section>
+
+      <!-- Payment / Mandate Details Card -->
+      <section id="details-card" class="card hidden" aria-live="polite">
+        <div class="card__header">
+          <div>
+            <h1 class="card__title" id="details-heading">UPI Request</h1>
+            <p class="card__subtitle" id="details-subheading">Verify details before approving in your UPI app</p>
+          </div>
+          <span id="type-badge" class="badge badge--pay">Standard Payment</span>
+        </div>
+
+        <div id="status-banner" class="status-banner status-banner--redirecting">
+          <div id="status-icon" class="status-banner__icon" aria-hidden="true">
+            <div class="spinner"></div>
+          </div>
+          <div>
+            <p id="status-title" class="status-banner__title">Opening your UPI app…</p>
+            <p id="status-desc" class="status-banner__desc">If nothing opens automatically, tap “Open UPI App” below.</p>
+          </div>
+        </div>
+
+        <div class="amount-hero">
+          <div>
+            <div id="amount-label" class="amount-hero__label">Amount</div>
+            <div id="amount-value" class="amount-hero__value">—</div>
+            <div id="amount-rule" class="countdown-text hidden"></div>
+          </div>
+          <span id="expiry-badge" class="badge badge--neutral">
+            <span class="badge__dot" aria-hidden="true"></span>
+            <span id="expiry-badge-text">No expiry</span>
+          </span>
+        </div>
+
+        <dl class="meta-list">
+          <div class="meta-row">
+            <dt class="meta-row__label">Payee Name</dt>
+            <dd id="meta-pn" class="meta-row__value">—</dd>
+          </div>
+          <div class="meta-row">
+            <dt class="meta-row__label">UPI ID</dt>
+            <dd id="meta-pa" class="meta-row__value mono">—</dd>
+          </div>
+          <div class="meta-row">
+            <dt class="meta-row__label">Type</dt>
+            <dd id="meta-type" class="meta-row__value">—</dd>
+          </div>
+          <div class="meta-row">
+            <dt class="meta-row__label">Transaction Note</dt>
+            <dd id="meta-tn" class="meta-row__value">—</dd>
+          </div>
+          <div class="meta-row" id="row-recur" hidden>
+            <dt class="meta-row__label">Frequency</dt>
+            <dd id="meta-recur" class="meta-row__value">—</dd>
+          </div>
+          <div class="meta-row">
+            <dt class="meta-row__label">Expiry Status</dt>
+            <dd class="meta-row__value">
+              <span id="meta-expiry-status">No expiry set</span>
+              <span id="meta-expiry-countdown" class="countdown-text hidden"></span>
+            </dd>
+          </div>
+        </dl>
+
+        <div class="actions-stack">
+          <a id="open-upi-btn" href="#" class="btn btn--primary btn--lg btn--full">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <line x1="10" y1="14" x2="21" y2="3"></line>
+            </svg>
+            Open UPI App
+          </a>
+          <button id="copy-upi-btn" type="button" class="btn btn--secondary btn--full">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            Copy UPI String
+          </button>
+        </div>
+
+        <details class="payload-details">
+          <summary>
+            <span>Raw UPI Payload</span>
+            <span class="mono">upi://…</span>
+          </summary>
+          <div class="payload-details__body">
+            <pre id="raw-upi-pre" class="payload-pre"></pre>
+          </div>
+        </details>
+      </section>
+    </main>
+
+    <footer class="footer-note">
+      Need to turn a QR screenshot into a shareable link?
+      <a href="make.html">Open Generator Dashboard</a>
+    </footer>
+  </div>
 </body>
 </html>
