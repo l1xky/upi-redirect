@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>QR to Redirect Link</title>
+  <script src="https://unpkg.com/html5-qrcode"></script>
+</head>
+<body style="font-family:sans-serif; padding:20px;">
+  <h3>QR Image Upload Karein</h3>
+  <input type="file" id="qr-input" accept="image/*">
+  <div id="reader" style="display:none;"></div>
+  <p><b>Shareable Redirect Link:</b></p>
+  <input type="text" id="out" style="width:100%; padding:8px;" readonly onclick="this.select()">
+  <script>
+    document.getElementById("qr-input").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const html5QrCode = new Html5Qrcode("reader");
+      try {
+        const decodedText = await html5QrCode.scanFile(file, true);
+        const finalUrl = "https://l1xky.github.io/upi-redirect/?link=" + encodeURIComponent(decodedText);
+        document.getElementById("out").value = finalUrl;
+      } catch (err) {
+        alert("QR scan nahi ho paya: " + err);
+      }
+    });
+  </script>
+</body>
+</html>
