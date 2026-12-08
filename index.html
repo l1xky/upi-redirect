@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Opening UPI...</title>
+</head>
+<body>
+  <p id="msg">Redirecting to UPI app...</p>
+  <a id="btn" style="display:none; padding:12px 20px; background:#000; color:#fff; text-decoration:none; border-radius:6px;">Open UPI App</a>
+  <script>
+    const upi = new URLSearchParams(window.location.search).get("link");
+    if (upi && upi.startsWith("upi://")) {
+      const btn = document.getElementById("btn");
+      btn.href = upi;
+      btn.style.display = "inline-block";
+      window.location.href = upi;
+    } else {
+      document.getElementById("msg").innerText = "Invalid UPI link.";
+    }
+  </script>
+</body>
+</html>
